@@ -1,0 +1,15 @@
+{
+  "name": "telon-de-acero",
+  "version": "1.0.0",
+  "description": "Telón de Acero 1975 v3 (16 vs 16) para jugar en línea con amigos",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "dependencies": {
+    "ws": "^8.18.0"
+  }
+}
