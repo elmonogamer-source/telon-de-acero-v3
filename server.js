@@ -1,123 +1,234 @@
-// Telón de Acero 1975 · servidor para jugar en línea.
-// Entrega la página del juego y reenvía los mensajes entre el anfitrión y sus invitados.
-// El anfitrión corre la batalla en su navegador; este servidor solo hace de puente.
+// Telón de Acero 1975 · servidor de partidas en línea
+// Sirve el juego (public/index.html) y reenvía los mensajes entre los jugadores de cada sala.
+// No necesita instalar nada: solo Node.js 18 o más nuevo.  Arranque:  node server.js
 'use strict';
 const http = require('http');
+const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
-const { WebSocketServer } = require('ws');
+const zlib = require('zlib');
 
 const PORT = process.env.PORT || 3000;
-const MAX_PLAYERS = 32;            // 16 vs 16: el anfitrión más 31 invitados
-const PAGE = path.join(__dirname, 'index.html');
+// el juego es un solo archivo: index.html junto a este server.js (o dentro de una carpeta public/)
+const PUB = fs.existsSync(path.join(__dirname, 'public', 'index.html')) ? path.join(__dirname, 'public') : __dirname;
+const MAX_ROOMS = 60;          // salas a la vez
+const MAX_PEERS = 8;           // jugadores por sala (anfitrión incluido)
+const MAX_MSG = 1 << 20;       // 1 MB por mensaje
+const RATE = 160;              // mensajes por segundo por jugador (ráfaga x2)
 
-const rooms = new Map();           // código → sala
-
-function newCode() {
-  const A = 'ABCDEFGHJKLMNPQRSTUVWXYZ';
-  for (;;) {
-    let c = '';
-    for (let i = 0; i < 4; i++) c += A[Math.floor(Math.random() * A.length)];
-    if (!rooms.has(c)) return c;
-  }
+// ---------- archivos ----------
+const cache = new Map();
+function getFile(name) {
+  const p = path.join(PUB, name);
+  if (!p.startsWith(PUB)) return null;
+  let st;
+  try { st = fs.statSync(p); } catch (e) { return null; }
+  if (!st.isFile()) return null;
+  const c = cache.get(p);
+  if (c && c.mtime === st.mtimeMs) return c;
+  const raw = fs.readFileSync(p);
+  const f = { mtime: st.mtimeMs, raw, gz: zlib.gzipSync(raw, { level: 9 }), type: 'text/html; charset=utf-8',
+    etag: '"' + crypto.createHash('sha1').update(raw).digest('hex').slice(0, 16) + '"' };
+  cache.set(p, f);
+  return f;
 }
-const cleanName = n => String(n || 'Jugador').replace(/[\u0000-\u001f]/g, '').trim().slice(0, 14) || 'Jugador';
-const roomList = () => [...rooms.values()].map(r => ({ code: r.code, name: r.hostName, n: r.peers.size + 1, max: MAX_PLAYERS }));
-const send = (ws, s) => { if (ws && ws.readyState === 1) ws.send(s); };
 
+// ---------- salas ----------
+const rooms = new Map();
+const LETTERS = 'ABCDEFGHJKLMNPQRSTUVWXYZ';
+function newCode() {
+  let s;
+  do { s = ''; for (let i = 0; i < 4; i++) s += LETTERS[crypto.randomInt(LETTERS.length)]; } while (rooms.has(s));
+  return s;
+}
+const clean = (s, n) => String(s || '').replace(/[\u0000-\u001f<>]/g, '').trim().slice(0, n);
+function listRooms() {
+  const out = [];
+  for (const r of rooms.values()) out.push({ code: r.code, name: r.name, n: r.peers.size, max: MAX_PEERS, age: Math.round((Date.now() - r.created) / 1000) });
+  return out.sort((a, b) => a.age - b.age);
+}
+
+// ---------- HTTP ----------
 const server = http.createServer((req, res) => {
-  const url = req.url.split('?')[0];
-  if (url === '/' || url === '/index.html') {
-    fs.readFile(PAGE, (err, data) => {
-      if (err) { res.writeHead(500, { 'Content-Type': 'text/plain; charset=utf-8' }); res.end('Falta el archivo index.html junto a server.js.'); return; }
-      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-cache' });
-      res.end(data);
-    });
-    return;
-  }
-  if (url === '/rooms') {
-    res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
-    res.end(JSON.stringify(roomList()));
-    return;
-  }
-  if (url === '/health') { res.writeHead(200, { 'Content-Type': 'text/plain' }); res.end('ok'); return; }
-  res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' }); res.end('No encontrado');
+  const url = (req.url || '/').split('?')[0];
+  if (url === '/favicon.ico') { res.writeHead(204, { 'cache-control': 'max-age=86400' }); res.end(); return; }
+  if (url === '/health') { res.writeHead(200, { 'content-type': 'text/plain', 'cache-control': 'no-store' }); res.end('ok'); return; }
+  if (url === '/rooms') { res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' }); res.end(JSON.stringify(listRooms())); return; }
+  if (req.method !== 'GET' && req.method !== 'HEAD') { res.writeHead(405); res.end(); return; }
+  if (url !== '/' && url !== '/index.html') { res.writeHead(404, { 'content-type': 'text/plain; charset=utf-8' }); res.end('No encontrado'); return; }
+  const f = getFile('index.html');
+  if (!f) { res.writeHead(500, { 'content-type': 'text/plain; charset=utf-8' }); res.end('Falta el archivo index.html junto a server.js'); return; }
+  if (req.headers['if-none-match'] === f.etag) { res.writeHead(304, { etag: f.etag }); res.end(); return; }
+  const gz = /\bgzip\b/.test(req.headers['accept-encoding'] || '');
+  const body = gz ? f.gz : f.raw;
+  const h = { 'content-type': f.type, 'content-length': body.length, 'cache-control': 'no-cache', etag: f.etag };
+  if (gz) h['content-encoding'] = 'gzip';
+  res.writeHead(200, h);
+  res.end(req.method === 'HEAD' ? undefined : body);
 });
 
-const wss = new WebSocketServer({ server, path: '/ws', maxPayload: 8 * 1024 * 1024 });
-
-wss.on('connection', ws => {
-  ws.alive = true;
-  ws.on('pong', () => { ws.alive = true; });
-  ws.room = null;      // sala a la que pertenece
-  ws.pid = 0;          // 1 = anfitrión, 2+ = invitado
-
-  ws.on('message', (buf, isBinary) => {
-    if (isBinary) return;
-    const msg = buf.toString();
-    const r = ws.room;
-
-    // primer mensaje: crear o unirse
-    if (!r) {
-      let o; try { o = JSON.parse(msg); } catch (e) { return; }
-      if (!o || typeof o !== 'object') return;
-      if (o.t === 'create') {
-        const code = newCode();
-        const room = { code, host: ws, hostName: cleanName(o.name), peers: new Map(), next: 2 };
-        rooms.set(code, room);
-        ws.room = room; ws.pid = 1;
-        send(ws, JSON.stringify({ t: '_created', code }));
-      } else if (o.t === 'join') {
-        const room = rooms.get(String(o.code || '').toUpperCase());
-        if (!room) { send(ws, JSON.stringify({ t: '_err', msg: 'No existe una partida con ese código.' })); return; }
-        if (room.peers.size + 1 >= MAX_PLAYERS) { send(ws, JSON.stringify({ t: '_err', msg: 'La partida está llena.' })); return; }
-        const id = room.next++;
-        room.peers.set(id, ws);
-        ws.room = room; ws.pid = id;
-        const name = cleanName(o.name);
-        send(ws, JSON.stringify({ t: '_joined', code: room.code, id, host: room.hostName }));
-        send(room.host, '0|' + JSON.stringify({ t: '_peer', id, name, team: o.team === 1 ? 1 : 0, on: true }));
+// ---------- WebSocket (RFC 6455, sin dependencias) ----------
+class Conn {
+  constructor(sock) {
+    this.sock = sock; this.buf = Buffer.alloc(0); this.frag = null; this.open = true; this.seen = Date.now();
+    this.room = null; this.id = 0; this.host = false; this.name = '';
+    this.tokens = RATE * 2; this.tokT = Date.now();
+    sock.on('data', d => this.onData(d));
+    sock.on('close', () => this.onClose());
+    sock.on('error', () => {});
+  }
+  onData(d) {
+    this.seen = Date.now();
+    this.buf = this.buf.length ? Buffer.concat([this.buf, d]) : d;
+    for (;;) {
+      const b = this.buf;
+      if (b.length < 2) return;
+      const fin = (b[0] & 0x80) !== 0, op = b[0] & 0x0f, masked = (b[1] & 0x80) !== 0;
+      let len = b[1] & 0x7f, off = 2;
+      if (len === 126) { if (b.length < 4) return; len = b.readUInt16BE(2); off = 4; }
+      else if (len === 127) { if (b.length < 10) return; if (b.readUInt32BE(2) !== 0) { this.close(1009); return; } len = b.readUInt32BE(6); off = 10; }
+      if (len > MAX_MSG) { this.close(1009); return; }
+      if (!masked) { this.close(1002); return; }
+      if (b.length < off + 4 + len) return;
+      const mask = b.subarray(off, off + 4); off += 4;
+      const data = Buffer.allocUnsafe(len);
+      for (let i = 0; i < len; i++) data[i] = b[off + i] ^ mask[i & 3];
+      this.buf = b.subarray(off + len);
+      if (op === 0x8) { this.close(1000); return; }
+      if (op === 0x9) { this.frame(0xA, data); continue; }
+      if (op === 0xA) continue;
+      if (op === 0x1 || op === 0x2) {
+        if (fin) this.onMsg(data.toString('utf8')); else this.frag = [data];
+      } else if (op === 0x0 && this.frag) {
+        this.frag.push(data);
+        if (fin) { const m = Buffer.concat(this.frag).toString('utf8'); this.frag = null; this.onMsg(m); }
       }
+    }
+  }
+  frame(op, payload) {
+    if (!this.open) return;
+    if (this.sock.writableLength > 8 * MAX_MSG) { this.close(1008); return; }   // cliente atascado
+    const len = payload.length;
+    let h;
+    if (len < 126) { h = Buffer.allocUnsafe(2); h[1] = len; }
+    else if (len < 65536) { h = Buffer.allocUnsafe(4); h[1] = 126; h.writeUInt16BE(len, 2); }
+    else { h = Buffer.allocUnsafe(10); h[1] = 127; h.writeUInt32BE(0, 2); h.writeUInt32BE(len, 6); }
+    h[0] = 0x80 | op;
+    this.sock.write(Buffer.concat([h, payload]));
+  }
+  send(str) { this.frame(0x1, Buffer.from(str, 'utf8')); }
+  close(code) {
+    if (!this.open) return;
+    const p = Buffer.allocUnsafe(2); p.writeUInt16BE(code || 1000, 0);
+    try { this.frame(0x8, p); } catch (e) {}
+    this.open = false;
+    try { this.sock.end(); } catch (e) {}
+    setTimeout(() => { try { this.sock.destroy(); } catch (e) {} }, 1500);
+    this.leave();
+  }
+  onClose() { this.open = false; this.leave(); }
+  allow() {
+    const t = Date.now();
+    this.tokens = Math.min(RATE * 2, this.tokens + (t - this.tokT) * RATE / 1000); this.tokT = t;
+    if (this.tokens < 1) return false;
+    this.tokens--; return true;
+  }
+  onMsg(m) {
+    if (!this.allow()) return;
+    const r = this.room;
+    if (!r) { this.control(m); return; }
+    if (this.host) {
+      // anfitrión → jugadores:  "*|msg"  (todos)   "*-5|msg"  (todos menos el 5)   "5|msg"  (solo el 5)
+      const i = m.indexOf('|'); if (i < 1) return;
+      const tgt = m.slice(0, i), body = m.slice(i + 1);
+      if (tgt === '*') { for (const p of r.peers.values()) if (p !== this) p.send(body); }
+      else if (tgt.startsWith('*-')) { const ex = +tgt.slice(2); for (const [id, p] of r.peers) if (p !== this && id !== ex) p.send(body); }
+      else { const p = r.peers.get(+tgt); if (p && p !== this) p.send(body); }
+    } else {
+      // jugador → anfitrión, con su número delante
+      r.host.send(this.id + '|' + m);
+    }
+  }
+  control(m) {
+    let o; try { o = JSON.parse(m); } catch (e) { return; }
+    if (!o || typeof o !== 'object') return;
+    if (o.t === 'list') { this.send(JSON.stringify({ t: '_list', rooms: listRooms() })); return; }
+    if (o.t === 'create') {
+      if (rooms.size >= MAX_ROOMS) { this.send(JSON.stringify({ t: '_err', msg: 'El servidor está lleno. Prueba en un rato.' })); return; }
+      const code = newCode();
+      const room = { code, name: clean(o.name, 14) || 'Jugador', peers: new Map(), next: 2, created: Date.now(), host: this };
+      rooms.set(code, room);
+      this.room = room; this.id = 1; this.host = true; this.name = room.name;
+      room.peers.set(1, this);
+      this.send(JSON.stringify({ t: '_created', code, id: 1 }));
+      console.log(`[sala ${code}] creada por ${room.name}`);
       return;
     }
-
-    if (ws.pid === 1) {
-      // anfitrión → "destino|mensaje": * todos, *-id todos menos id, id uno solo
-      const i = msg.indexOf('|');
-      if (i < 0) return;
-      const tgt = msg.slice(0, i), body = msg.slice(i + 1);
-      if (tgt === '*') { for (const p of r.peers.values()) send(p, body); }
-      else if (tgt.startsWith('*-')) { const ex = +tgt.slice(2); for (const [id, p] of r.peers) if (id !== ex) send(p, body); }
-      else send(r.peers.get(+tgt), body);
-    } else {
-      // invitado → anfitrión, con su número delante
-      send(r.host, ws.pid + '|' + msg);
+    if (o.t === 'join') {
+      const room = rooms.get(clean(o.code, 4).toUpperCase());
+      if (!room) { this.send(JSON.stringify({ t: '_err', msg: 'No existe una partida con ese código.' })); return; }
+      if (room.peers.size >= MAX_PEERS) { this.send(JSON.stringify({ t: '_err', msg: 'La partida está llena.' })); return; }
+      const id = room.next++;
+      this.room = room; this.id = id; this.host = false; this.name = clean(o.name, 14) || 'Jugador';
+      room.peers.set(id, this);
+      this.send(JSON.stringify({ t: '_joined', code: room.code, id, host: room.name }));
+      room.host.send('0|' + JSON.stringify({ t: '_peer', id, on: true, name: this.name, team: o.team === 1 ? 1 : 0 }));
+      console.log(`[sala ${room.code}] entra ${this.name} (${room.peers.size} jugadores)`);
     }
-  });
-
-  ws.on('close', () => {
-    const r = ws.room;
-    if (!r) return;
-    ws.room = null;
-    if (ws.pid === 1) {
+  }
+  leave() {
+    const r = this.room; if (!r) return;
+    this.room = null;
+    r.peers.delete(this.id);
+    if (this.host) {
       rooms.delete(r.code);
-      for (const p of r.peers.values()) { p.room = null; send(p, JSON.stringify({ t: '_hostgone' })); try { p.close(); } catch (e) {} }
-      r.peers.clear();
-    } else if (r.peers.get(ws.pid) === ws) {
-      r.peers.delete(ws.pid);
-      send(r.host, '0|' + JSON.stringify({ t: '_peer', id: ws.pid, on: false }));
+      for (const p of r.peers.values()) { p.send(JSON.stringify({ t: '_hostgone' })); p.room = null; p.close(1000); }
+      console.log(`[sala ${r.code}] cerrada`);
+    } else if (r.host && r.host.open) {
+      r.host.send('0|' + JSON.stringify({ t: '_peer', id: this.id, on: false }));
+      console.log(`[sala ${r.code}] sale ${this.name} (${r.peers.size} jugadores)`);
     }
-  });
-  ws.on('error', () => {});
+  }
+}
+
+const conns = new Set();
+server.on('upgrade', (req, sock) => {
+  const key = req.headers['sec-websocket-key'];
+  if ((req.url || '').split('?')[0] !== '/ws' || !key || String(req.headers.upgrade).toLowerCase() !== 'websocket') { sock.destroy(); return; }
+  const accept = crypto.createHash('sha1').update(key + '258EAFA5-E914-47DA-95CA-C5AB0DC85B11').digest('base64');
+  sock.write('HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ' + accept + '\r\n\r\n');
+  sock.setNoDelay(true);
+  sock.setTimeout(0);
+  const c = new Conn(sock);
+  conns.add(c);
+  sock.on('close', () => conns.delete(c));
 });
 
-// corta las conexiones que dejaron de responder
+// latido: mantiene viva la conexión y corta a quien dejó de responder
 setInterval(() => {
-  for (const ws of wss.clients) {
-    if (!ws.alive) { ws.terminate(); continue; }
-    ws.alive = false;
-    try { ws.ping(); } catch (e) {}
+  const t = Date.now();
+  for (const c of conns) {
+    if (!c.open) { conns.delete(c); continue; }
+    if (t - c.seen > 45000) { c.close(1001); conns.delete(c); continue; }
+    c.frame(0x9, Buffer.alloc(0));
   }
-}, 30000);
+}, 15000).unref();
 
-server.listen(PORT, () => console.log('Telón de Acero en línea, puerto ' + PORT));
+server.listen(PORT, '0.0.0.0', () => console.log(`Telón de Acero 1975 · servidor listo en el puerto ${PORT}`));
+
+// Siempre encendido en Render gratis: el plan gratis apaga el servidor tras 15 minutos sin visitas.
+// Render da la dirección pública en RENDER_EXTERNAL_URL (o se puede poner a mano en KEEPALIVE_URL);
+// el servidor se visita a sí mismo cada 10 minutos por esa dirección y así nunca llega a dormirse.
+const SELF_URL = (process.env.KEEPALIVE_URL || process.env.RENDER_EXTERNAL_URL || '').replace(/\/+$/, '');
+if (SELF_URL && process.env.KEEPALIVE !== 'off') {
+  const https = require('https');
+  const ping = () => {
+    const mod = SELF_URL.startsWith('https:') ? https : http;
+    const rq = mod.get(SELF_URL + '/health?keepalive=1', r => { r.resume(); });
+    rq.setTimeout(20000, () => rq.destroy());
+    rq.on('error', e => console.log('Auto-ping falló:', e.message));
+  };
+  setInterval(ping, 10 * 60 * 1000);
+  setTimeout(ping, 60 * 1000);
+  console.log('Auto-ping activado: ' + SELF_URL + '/health cada 10 minutos');
+}
