@@ -13,6 +13,8 @@ const PORT = process.env.PORT || 3000;
 const PUB = fs.existsSync(path.join(__dirname, 'public', 'index.html')) ? path.join(__dirname, 'public') : __dirname;
 const MAX_ROOMS = 60;          // salas a la vez
 const MAX_PEERS = 8;           // jugadores por sala (anfitrión incluido)
+const PUB_CODE = 'PUBL';       // la partida pública que el propio servidor mantiene siempre abierta
+const PUB_PEERS = 13;          // en la pública: el servidor + 12 jugadores
 const MAX_MSG = 1 << 20;       // 1 MB por mensaje
 const RATE = 160;              // mensajes por segundo por jugador (ráfaga x2)
 
@@ -44,7 +46,7 @@ function newCode() {
 const clean = (s, n) => String(s || '').replace(/[\u0000-\u001f<>]/g, '').trim().slice(0, n);
 function listRooms() {
   const out = [];
-  for (const r of rooms.values()) out.push({ code: r.code, name: r.name, n: r.peers.size, max: MAX_PEERS, age: Math.round((Date.now() - r.created) / 1000) });
+  for (const r of rooms.values()) out.push({ code: r.code, name: r.name, n: r.peers.size, max: r.pub ? PUB_PEERS : MAX_PEERS, age: Math.round((Date.now() - r.created) / 1000) });
   return out.sort((a, b) => a.age - b.age);
 }
 
@@ -52,6 +54,7 @@ function listRooms() {
 const server = http.createServer((req, res) => {
   const url = (req.url || '/').split('?')[0];
   if (url === '/favicon.ico') { res.writeHead(204, { 'cache-control': 'max-age=86400' }); res.end(); return; }
+  if (url === '/estado') { const room = pub && pub.vc.room; res.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' }); res.end(JSON.stringify({ version: '2026-12-16', partidaPublica: room ? 'funcionando (' + (room.peers.size - 1) + ' jugadores)' : PSTAT.estado, error: PSTAT.error, reinicios: PSTAT.reinicios, headless: fs.existsSync(path.join(__dirname, 'headless.js')), carpeta: PUB === __dirname ? 'raíz' : 'public/', memoriaMB: Math.round(process.memoryUsage().rss / 1048576) }, null, 1)); return; }
   if (url === '/health') { res.writeHead(200, { 'content-type': 'text/plain', 'cache-control': 'no-store' }); res.end('ok'); return; }
   if (url === '/rooms') { res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' }); res.end(JSON.stringify(listRooms())); return; }
   if (req.method !== 'GET' && req.method !== 'HEAD') { res.writeHead(405); res.end(); return; }
@@ -155,8 +158,10 @@ class Conn {
     if (o.t === 'list') { this.send(JSON.stringify({ t: '_list', rooms: listRooms() })); return; }
     if (o.t === 'create') {
       if (rooms.size >= MAX_ROOMS) { this.send(JSON.stringify({ t: '_err', msg: 'El servidor está lleno. Prueba en un rato.' })); return; }
-      const code = newCode();
-      const room = { code, name: clean(o.name, 14) || 'Jugador', peers: new Map(), next: 2, created: Date.now(), host: this };
+      const pub = !!(o.pub && this.internal);
+      if (pub && rooms.has(PUB_CODE)) return;
+      const code = pub ? PUB_CODE : newCode();
+      const room = { code, name: clean(o.name, 18) || 'Jugador', peers: new Map(), next: 2, created: Date.now(), host: this, pub };
       rooms.set(code, room);
       this.room = room; this.id = 1; this.host = true; this.name = room.name;
       room.peers.set(1, this);
@@ -167,7 +172,7 @@ class Conn {
     if (o.t === 'join') {
       const room = rooms.get(clean(o.code, 4).toUpperCase());
       if (!room) { this.send(JSON.stringify({ t: '_err', msg: 'No existe una partida con ese código.' })); return; }
-      if (room.peers.size >= MAX_PEERS) { this.send(JSON.stringify({ t: '_err', msg: 'La partida está llena.' })); return; }
+      if (room.peers.size >= (room.pub ? PUB_PEERS : MAX_PEERS)) { this.send(JSON.stringify({ t: '_err', msg: 'La partida está llena.' })); return; }
       const id = room.next++;
       this.room = room; this.id = id; this.host = false; this.name = clean(o.name, 14) || 'Jugador';
       room.peers.set(id, this);
@@ -214,7 +219,48 @@ setInterval(() => {
   }
 }, 15000).unref();
 
-server.listen(PORT, '0.0.0.0', () => console.log(`Telón de Acero 1975 · servidor listo en el puerto ${PORT}`));
+server.listen(PORT, '0.0.0.0', () => { console.log(`Telón de Acero 1975 · servidor listo en el puerto ${PORT}`); startPublic(); });
+
+// ---------- partida pública permanente ----------
+// headless.js corre el juego sin pantalla en un hilo aparte y hace de anfitrión de la sala PUBL.
+// Cuando la sala queda vacía un rato después de jugar, se reinicia con el mapa intacto y una partida nueva.
+let pub = null;
+const PSTAT = { estado: 'sin iniciar', error: '', reinicios: 0, desde: 0 };
+function startPublic() {
+  if (process.env.PUBLIC === 'off') { PSTAT.estado = 'apagada (variable PUBLIC=off)'; console.log('[público] apagada por la variable PUBLIC=off'); return; }
+  if (!fs.existsSync(path.join(__dirname, 'headless.js'))) { PSTAT.estado = 'falta headless.js'; console.log('[público] FALTA el archivo headless.js junto a server.js: súbelo a GitHub'); return; }
+  const html = path.join(PUB, 'index.html');
+  if (!fs.existsSync(html)) { PSTAT.estado = 'falta index.html'; console.log('[público] falta index.html'); return; }
+  PSTAT.estado = 'arrancando'; PSTAT.desde = Date.now(); console.log('[público] arrancando la partida pública…');
+  const { Worker } = require('worker_threads');
+  let w;
+  try { w = new Worker(path.join(__dirname, 'headless.js'), { workerData: { html }, resourceLimits: { maxOldGenerationSizeMb: 320 } }); }
+  catch (e) { PSTAT.estado = 'no se pudo arrancar'; PSTAT.error = e.message; console.log('[público] no se pudo arrancar:', e.message); return; }
+  const vc = Object.create(Conn.prototype);
+  Object.assign(vc, { sock: null, open: true, seen: Date.now(), room: null, id: 0, host: false, name: '', internal: true });
+  vc.send = str => { try { w.postMessage(str); } catch (e) {} };
+  vc.allow = () => true;
+  vc.close = () => { if (!vc.open) return; vc.open = false; vc.leave(); };
+  const me = { w, vc, played: false, emptySince: 0, alive: true };
+  pub = me;
+  w.on('message', m => { if (typeof m === 'string') vc.onMsg(m); else if (m && m.restart) restartPublic(3000); });
+  w.on('error', e => { PSTAT.estado = 'error'; PSTAT.error = String(e && (e.stack || e.message) || e).slice(0, 600); console.log('[público] error:', e && (e.stack || e.message)); });
+  w.on('exit', c => { if (pub === me && me.alive) { PSTAT.reinicios++; if (PSTAT.estado !== 'error') PSTAT.estado = 'se detuvo (' + c + ')'; console.log('[público] se detuvo (' + c + '), reiniciando'); me.alive = false; vc.close(); setTimeout(startPublic, 5000); } });
+}
+function restartPublic(delay) {
+  const me = pub; if (!me) return;
+  me.alive = false; pub = null; me.vc.close();
+  me.w.terminate().catch(() => {});
+  setTimeout(startPublic, delay || 1000);
+}
+setInterval(() => {
+  const me = pub; if (!me || !me.vc.room) return;
+  const n = me.vc.room.peers.size - 1;
+  if (n > 0) { me.played = true; me.emptySince = 0; return; }
+  if (!me.played) return;
+  if (!me.emptySince) me.emptySince = Date.now();
+  else if (Date.now() - me.emptySince > 60000) { console.log('[público] sin jugadores: partida y mapa nuevos'); restartPublic(1000); }
+}, 5000);
 
 // Siempre encendido en Render gratis: el plan gratis apaga el servidor tras 15 minutos sin visitas.
 // Render da la dirección pública en RENDER_EXTERNAL_URL (o se puede poner a mano en KEEPALIVE_URL);
